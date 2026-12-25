@@ -1,0 +1,155 @@
+name: Daily Plugin Harvest
+
+on:
+  schedule:
+    - cron: '30 17 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Sync scope (all / updated / added)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - updated
+          - added
+      dry_run:
+        description: 'Read-only diff check without writing storage'
+        required: false
+        default: false
+        type: boolean
+      limit:
+        description: 'Max plugins total (0 = unlimited within time budget)'
+        required: false
+        default: '0'
+        type: string
+      max_minutes:
+        description: 'Per-shard time budget in minutes'
+        required: false
+        default: '35'
+        type: string
+      skip_webhook:
+        description: 'Skip completion webhook notification'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: obm-daily-harvest
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  harvest_shard:
+    name: Harvest Shard #${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.dry_run == true && '[0]' || '[0, 1]') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run harvest shard
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SCOPE="${{ inputs.scope || 'all' }}"
+          MAX_MIN="${{ inputs.max_minutes || '35' }}"
+          LIMIT_NUM="${{ inputs.limit || '0' }}"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            node harvest-daily.js --dry-run --only="${SCOPE}" --limit="${LIMIT_NUM}"
+            exit 0
+          fi
+          EXTRA="--shard=${{ matrix.shard }}/2 --no-flush --only=${SCOPE} --conc=6 --delay=80 --max-minutes=${MAX_MIN} --delta-out=shard-stage-${{ matrix.shard }}/shard-delta-${{ matrix.shard }}.json"
+          if [ "${LIMIT_NUM}" != "0" ] && [ -n "${LIMIT_NUM}" ]; then
+            EXTRA="${EXTRA} --limit=${LIMIT_NUM}"
+          fi
+          node harvest-daily.js --apply ${EXTRA}
+
+      - name: Upload shard delta
+        if: ${{ always() && inputs.dry_run != true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-delta-${{ matrix.shard }}
+          path: shard-stage-${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: 1
+
+  finalize:
+    name: Snapshot, Flush Catalog & Notify
+    needs: harvest_shard
+    if: ${{ always() && inputs.dry_run != true && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-delta-*
+          path: shard-deltas
+          merge-multiple: true
+
+      - name: Create pre-flush snapshot
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+        run: node lib/snapshot.js --id="harv-${{ github.run_id }}"
+
+      - name: Merge deltas and flush catalog & queue
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+        run: node harvest-daily.js --apply --merge-deltas=shard-deltas
+
+      - name: Mirror latest Linux Obsidian AppImage
+        continue-on-error: true
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node lib/obsidian-mirror.js --arch=x64
+
+      - name: Send HMAC completion webhook
+        if: ${{ inputs.skip_webhook != true }}
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+        run: node lib/webhook.js

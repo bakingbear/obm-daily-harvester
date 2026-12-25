@@ -1,0 +1,15 @@
+{
+  "name": "obm-daily-harvester",
+  "version": "1.0.0",
+  "description": "Lightweight public Obsidian community plugin harvester and COS archiver",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dry-run": "node harvest-daily.js --dry-run --limit=5"
+  },
+  "dependencies": {
+    "sharp": "^0.35.6"
+  }
+}

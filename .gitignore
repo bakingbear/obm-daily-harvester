@@ -1,0 +1,7 @@
+node_modules/
+shard-stage-*/
+shard-deltas/
+out/
+*.env
+*.key
+.DS_Store
