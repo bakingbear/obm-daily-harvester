@@ -233,17 +233,66 @@ function mergeVersionHistory(oldVers, newEntry) {
   return list;
 }
 
+function stripCode(md) {
+  let s = String(md || '');
+  s = s.replace(/```[\s\S]*?```/g, '');
+  s = s.replace(/~~~[\s\S]*?~~~/g, '');
+  s = s.replace(/(`+)([\s\S]*?)\1/g, (m, ticks, inner) => (inner.includes('\n') ? m : ''));
+  return s;
+}
+
 function extractImageRefs(md) {
-  const clean = String(md || '').replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
+  const clean = stripCode(md);
   const refs = new Set();
-  for (const m of clean.matchAll(/!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|((?:[^\s()]+|\([^\s()]*\))+))(?:\s+["'][^"']*["'])?\s*\)/g)) {
+  if (!clean) return refs;
+
+  // 1. Markdown inline images: supports <url with space> and one-level parens foo_(bar).png
+  const imgRe = /!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|((?:[^\s()]+|\([^\s()]*\))+))(?:\s+["'][^"']*["'])?\s*\)/g;
+  for (const m of clean.matchAll(imgRe)) {
     const u = (m[1] || m[2] || '').trim();
     if (u) refs.add(u);
   }
+
+  // 2. Reference-style image definitions (exclude footnotes [^id]:)
+  const defs = new Map();
+  for (const m of clean.matchAll(/^[ ]{0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*\n?[ \t]*(?:<([^>\n]+)>|([^\s\n]+))/gm)) {
+    const u = (m[2] || m[3] || '').trim();
+    if (u) defs.set(m[1].trim().toLowerCase(), u);
+  }
+  if (defs.size > 0) {
+    for (const m of clean.matchAll(/!\[([^\]]*)\]\[([^\]]*)\]/g)) {
+      const key = (m[2] || m[1]).trim().toLowerCase();
+      if (defs.has(key)) refs.add(defs.get(key));
+    }
+    for (const m of clean.matchAll(/!\[([^\]]+)\](?!\s*[\[(])/g)) {
+      const key = m[1].trim().toLowerCase();
+      if (defs.has(key)) refs.add(defs.get(key));
+    }
+  }
+
+  // 3. HTML <img src="..."> (double-quoted, single-quoted, unquoted)
   for (const m of clean.matchAll(/<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {
     const u = (m[1] || m[2] || m[3] || '').trim();
     if (u) refs.add(u);
   }
+
+  // 4. HTML <source srcset="..."> (dark/light <picture> themes, multi-candidate lists)
+  for (const m of clean.matchAll(/<source\b[^>]*?\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+    const raw = (m[1] || m[2] || '').trim();
+    for (const part of raw.split(',')) {
+      const u = part.trim().split(/\s+/)[0];
+      if (u) refs.add(u);
+    }
+  }
+
+  // 5. Obsidian wikilink images ![[path/to/img.png|width]]
+  for (const m of clean.matchAll(/!\[\[([^\]\n]+)\]\]/g)) {
+    const target = m[1].split('|')[0].trim();
+    if (/\.(?:png|jpe?g|gif|webp|svg|avif)(?:[?#].*)?$/i.test(target)) {
+      refs.add(target);
+    }
+  }
+
   return refs;
 }
 
@@ -263,11 +312,24 @@ function toRawGithub(urlStr) {
 function resolveImgDownloadUrl(ref, repo) {
   const trimmed = String(ref || '').trim();
   if (!trimmed || /^(?:data:|mailto:|#)/i.test(trimmed)) return null;
-  if (/^https?:\/\//i.test(trimmed)) return toRawGithub(trimmed) || trimmed;
-  if (/^\/\//.test(trimmed)) return `https:${trimmed}`;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const safe = trimmed.replace(/ /g, '%20');
+      return toRawGithub(safe) || new URL(safe).href;
+    } catch {
+      return null;
+    }
+  }
+  if (/^\/\//.test(trimmed)) {
+    try {
+      return new URL(`https:${trimmed.replace(/ /g, '%20')}`).href;
+    } catch {
+      return null;
+    }
+  }
   if (!repo) return null;
   try {
-    return new URL(trimmed, `https://raw.githubusercontent.com/${repo}/HEAD/`).href;
+    return new URL(trimmed.replace(/ /g, '%20'), `https://raw.githubusercontent.com/${repo}/HEAD/`).href;
   } catch {
     return null;
   }
@@ -306,17 +368,290 @@ async function syncNewPluginImages(cos, repo, readmeMd, existingImgs, opts = {})
   return { imgs: Object.keys(nextImgs).length ? nextImgs : undefined, newlyUploaded };
 }
 
-async function fetchLatestManifest(repo) {
-  for (const url of [
-    `https://github.com/${repo}/releases/latest/download/manifest.json`,
-    `https://raw.githubusercontent.com/${repo}/HEAD/manifest.json`
-  ]) {
-    try {
-      const r = await politeFetch(url, { maxBytes: 1024 * 1024, timeoutMs: 15000, retries: 2 });
-      if (r.ok && r.buf) return { raw: r.buf, json: JSON.parse(r.buf.toString('utf8')) };
-    } catch { }
+function safeJsonParse(buf) {
+  if (!buf || !buf.length) return null;
+  try {
+    const parsed = JSON.parse(buf.toString('utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
   }
-  return null;
+}
+
+function buildTagCandidates(tag) {
+  const raw = String(tag || '').trim();
+  if (!raw) return [];
+  const stripped = raw.replace(/^v/i, '');
+  const list = [raw];
+  if (stripped && stripped !== raw) list.push(stripped);
+  if (stripped && `v${stripped}` !== raw) list.push(`v${stripped}`);
+  return [...new Set(list)];
+}
+
+function buildTagAssetUrls(repo, tag, fn) {
+  return buildTagCandidates(tag).map((cand) => ({
+    tag: cand,
+    url: `https://github.com/${repo}/releases/download/${encodeURIComponent(cand)}/${fn}`
+  }));
+}
+
+function shouldDeferMissingMainUpdate({ kind, oldCard, hasMain }) {
+  return Boolean(!hasMain && kind === 'updated' && oldCard && oldCard.L === 1);
+}
+
+async function resolvePluginReleaseAssets(repo, { oldCard = null, kind = 'updated', deadlineMs = 0, fetchFn = politeFetch } = {}) {
+  const checkDeadline = () => {
+    if (deadlineMs > 0 && Date.now() >= deadlineMs) throw new Error('deadline reached');
+  };
+
+  let latestManifestRaw = null;
+  let latestManifest = null;
+  let headManifestRaw = null;
+  let headManifest = null;
+
+  // Phase 1: Fast path — releases/latest
+  checkDeadline();
+  try {
+    const r = await fetchFn(`https://github.com/${repo}/releases/latest/download/manifest.json`, {
+      maxBytes: 1024 * 1024,
+      timeoutMs: 15000,
+      retries: 2
+    });
+    if (r && r.ok && r.buf) {
+      const j = safeJsonParse(r.buf);
+      if (j) {
+        latestManifestRaw = r.buf;
+        latestManifest = j;
+      }
+    }
+  } catch (e) {
+    if (/deadline reached/.test(e.message)) throw e;
+  }
+
+  const stalled = Boolean(
+    kind === 'updated' &&
+    oldCard &&
+    oldCard.v &&
+    latestManifest &&
+    latestManifest.version &&
+    String(latestManifest.version).trim() === String(oldCard.v).trim()
+  );
+
+  if (latestManifest && !stalled) {
+    checkDeadline();
+    try {
+      const mainRes = await fetchFn(`https://github.com/${repo}/releases/latest/download/main.js`, {
+        maxBytes: 25 * 1048576,
+        timeoutMs: 30000,
+        retries: 2
+      });
+      if (mainRes && mainRes.ok && mainRes.buf && mainRes.buf.length > 0) {
+        let cssBuf = null;
+        try {
+          const cssRes = await fetchFn(`https://github.com/${repo}/releases/latest/download/styles.css`, {
+            maxBytes: 25 * 1048576,
+            timeoutMs: 30000,
+            retries: 1
+          });
+          if (cssRes && cssRes.ok && cssRes.buf && cssRes.buf.length > 0) cssBuf = cssRes.buf;
+        } catch (e) {
+          if (/deadline reached/.test(e.message)) throw e;
+        }
+        return {
+          manifestRaw: latestManifestRaw,
+          manifestJson: latestManifest,
+          mainBuf: mainRes.buf,
+          cssBuf,
+          version: String(latestManifest.version || '').trim(),
+          resolvedTag: '',
+          inlineReleaseNotes: '',
+          source: 'releases-latest'
+        };
+      }
+    } catch (e) {
+      if (/deadline reached/.test(e.message)) throw e;
+    }
+  }
+
+  // Phase 2: Obsidian-native tag path — HEAD/manifest.json -> releases/download/{tag}/
+  checkDeadline();
+  try {
+    const r = await fetchFn(`https://raw.githubusercontent.com/${repo}/HEAD/manifest.json`, {
+      maxBytes: 1024 * 1024,
+      timeoutMs: 15000,
+      retries: 2
+    });
+    if (r && r.ok && r.buf) {
+      const j = safeJsonParse(r.buf);
+      if (j) {
+        headManifestRaw = r.buf;
+        headManifest = j;
+      }
+    }
+  } catch (e) {
+    if (/deadline reached/.test(e.message)) throw e;
+  }
+
+  if (headManifest && headManifest.version) {
+    const tagCandidates = buildTagAssetUrls(repo, String(headManifest.version).trim(), 'main.js');
+    for (const cand of tagCandidates) {
+      checkDeadline();
+      try {
+        const mainRes = await fetchFn(cand.url, {
+          maxBytes: 25 * 1048576,
+          timeoutMs: 30000,
+          retries: 2
+        });
+        if (mainRes && mainRes.ok && mainRes.buf && mainRes.buf.length > 0) {
+          let manifestRaw = headManifestRaw;
+          let manifestJson = headManifest;
+          try {
+            const mRes = await fetchFn(`https://github.com/${repo}/releases/download/${encodeURIComponent(cand.tag)}/manifest.json`, {
+              maxBytes: 1024 * 1024,
+              timeoutMs: 15000,
+              retries: 1
+            });
+            if (mRes && mRes.ok && mRes.buf) {
+              const mj = safeJsonParse(mRes.buf);
+              if (mj) { manifestRaw = mRes.buf; manifestJson = mj; }
+            }
+          } catch (e) {
+            if (/deadline reached/.test(e.message)) throw e;
+          }
+          let cssBuf = null;
+          try {
+            const cssRes = await fetchFn(`https://github.com/${repo}/releases/download/${encodeURIComponent(cand.tag)}/styles.css`, {
+              maxBytes: 25 * 1048576,
+              timeoutMs: 30000,
+              retries: 1
+            });
+            if (cssRes && cssRes.ok && cssRes.buf && cssRes.buf.length > 0) cssBuf = cssRes.buf;
+          } catch (e) {
+            if (/deadline reached/.test(e.message)) throw e;
+          }
+          return {
+            manifestRaw,
+            manifestJson,
+            mainBuf: mainRes.buf,
+            cssBuf,
+            version: String((manifestJson && manifestJson.version) || headManifest.version).trim(),
+            resolvedTag: cand.tag,
+            inlineReleaseNotes: '',
+            source: 'release-tag'
+          };
+        }
+      } catch (e) {
+        if (/deadline reached/.test(e.message)) throw e;
+      }
+    }
+  }
+
+  // Phase 3: GitHub Releases API smart fallback (catches empty/broken latest & custom tags)
+  checkDeadline();
+  try {
+    const apiRes = await fetchFn(`https://api.github.com/repos/${repo}/releases?per_page=8`, {
+      maxBytes: 1024 * 1024,
+      timeoutMs: 15000,
+      accept: 'application/vnd.github+json',
+      retries: 1,
+      githubAuth: true
+    });
+    if (apiRes && apiRes.ok && apiRes.buf) {
+      const parsed = safeJsonParse(apiRes.buf);
+      const releases = Array.isArray(parsed) ? parsed : [];
+      const candidates = releases.filter((rel) =>
+        rel &&
+        !rel.draft &&
+        Array.isArray(rel.assets) &&
+        rel.assets.some((a) => a && a.name === 'main.js' && a.browser_download_url)
+      );
+      const chosen = candidates.find((rel) => !rel.prerelease) || candidates[0] || null;
+      if (chosen) {
+        const mainAsset = chosen.assets.find((a) => a && a.name === 'main.js' && a.browser_download_url);
+        const manifestAsset = chosen.assets.find((a) => a && a.name === 'manifest.json' && a.browser_download_url);
+        const cssAsset = chosen.assets.find((a) => a && a.name === 'styles.css' && a.browser_download_url);
+        checkDeadline();
+        const mainRes = await fetchFn(mainAsset.browser_download_url, {
+          maxBytes: 25 * 1048576,
+          timeoutMs: 30000,
+          retries: 2
+        });
+        if (mainRes && mainRes.ok && mainRes.buf && mainRes.buf.length > 0) {
+          let manifestRaw = headManifestRaw || latestManifestRaw;
+          let manifestJson = headManifest || latestManifest;
+          if (manifestAsset) {
+            try {
+              const mRes = await fetchFn(manifestAsset.browser_download_url, {
+                maxBytes: 1024 * 1024,
+                timeoutMs: 15000,
+                retries: 1
+              });
+              if (mRes && mRes.ok && mRes.buf) {
+                const mj = safeJsonParse(mRes.buf);
+                if (mj) { manifestRaw = mRes.buf; manifestJson = mj; }
+              }
+            } catch (e) {
+              if (/deadline reached/.test(e.message)) throw e;
+            }
+          }
+          let cssBuf = null;
+          if (cssAsset) {
+            try {
+              const cRes = await fetchFn(cssAsset.browser_download_url, {
+                maxBytes: 25 * 1048576,
+                timeoutMs: 30000,
+                retries: 1
+              });
+              if (cRes && cRes.ok && cRes.buf && cRes.buf.length > 0) cssBuf = cRes.buf;
+            } catch (e) {
+              if (/deadline reached/.test(e.message)) throw e;
+            }
+          }
+          const inlineReleaseNotes = String(chosen.body || '').replace(/\r\n/g, '\n').trim().slice(0, 3000);
+          const tagRaw = String(chosen.tag_name || '').trim();
+          const tagClean = tagRaw.replace(/^v/i, '');
+          return {
+            manifestRaw,
+            manifestJson,
+            mainBuf: mainRes.buf,
+            cssBuf,
+            version: String((manifestJson && manifestJson.version) || tagClean || '').trim(),
+            resolvedTag: tagRaw,
+            inlineReleaseNotes,
+            source: 'releases-api'
+          };
+        }
+      }
+    }
+  } catch (e) {
+    if (/deadline reached/.test(e.message)) throw e;
+  }
+
+  // Phase 4: Last-resort repo root fallback
+  const bestManifestRaw = latestManifestRaw || headManifestRaw;
+  const bestManifestJson = latestManifest || headManifest;
+  let headMainBuf = null;
+  checkDeadline();
+  try {
+    const fb = await fetchFn(`https://raw.githubusercontent.com/${repo}/HEAD/main.js`, {
+      maxBytes: 25 * 1048576,
+      timeoutMs: 45000,
+      retries: 1
+    });
+    if (fb && fb.ok && fb.buf && fb.buf.length > 0) headMainBuf = fb.buf;
+  } catch (e) {
+    if (/deadline reached/.test(e.message)) throw e;
+  }
+  return {
+    manifestRaw: bestManifestRaw,
+    manifestJson: bestManifestJson,
+    mainBuf: headMainBuf,
+    cssBuf: null,
+    version: String((bestManifestJson && bestManifestJson.version) || (oldCard && oldCard.v) || '').trim(),
+    resolvedTag: '',
+    inlineReleaseNotes: '',
+    source: headMainBuf ? 'repo-head' : 'none'
+  };
 }
 
 async function fetchLatestReadme(repo) {
@@ -331,8 +666,23 @@ async function fetchLatestReadme(repo) {
   return '';
 }
 
-async function fetchLatestReleaseNotes(repo, expectedVersion) {
+async function fetchLatestReleaseNotes(repo, expectedVersion, resolvedTag = '') {
   if (!repo) return '';
+  if (resolvedTag) {
+    try {
+      const r = await politeFetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(resolvedTag)}`, {
+        maxBytes: 512 * 1024,
+        timeoutMs: 12000,
+        accept: 'application/vnd.github+json',
+        retries: 1,
+        githubAuth: true
+      });
+      if (r.ok && r.buf) {
+        const j = safeJsonParse(r.buf);
+        if (j) return String(j.body || '').replace(/\r\n/g, '\n').trim().slice(0, 3000);
+      }
+    } catch { }
+  }
   try {
     const r = await politeFetch(`https://api.github.com/repos/${repo}/releases/latest`, {
       maxBytes: 512 * 1024,
@@ -342,7 +692,8 @@ async function fetchLatestReleaseNotes(repo, expectedVersion) {
       githubAuth: true
     });
     if (!r.ok || !r.buf) return '';
-    const j = JSON.parse(r.buf.toString('utf8'));
+    const j = safeJsonParse(r.buf);
+    if (!j) return '';
     const tag = String(j.tag_name || '').trim().replace(/^v/i, '');
     const exp = String(expectedVersion || '').trim().replace(/^v/i, '');
     if (exp && tag && tag !== exp) return '';
@@ -352,12 +703,12 @@ async function fetchLatestReleaseNotes(repo, expectedVersion) {
   }
 }
 
-async function syncPluginVaultFiles(cos, id, repo, manifestRaw, version, opts = {}) {
+async function uploadPluginVaultAssets(cos, id, assets, version, opts = {}) {
   const deadlineMs = Number(opts.deadlineMs) || 0;
   const specs = [
-    ['main.js', `https://github.com/${repo}/releases/latest/download/main.js`, 'application/javascript; charset=utf-8'],
-    ['manifest.json', `https://github.com/${repo}/releases/latest/download/manifest.json`, 'application/json; charset=utf-8'],
-    ['styles.css', `https://github.com/${repo}/releases/latest/download/styles.css`, 'text/css; charset=utf-8']
+    ['main.js', assets && assets.mainBuf, 'application/javascript; charset=utf-8'],
+    ['manifest.json', assets && assets.manifestRaw, 'application/json; charset=utf-8'],
+    ['styles.css', assets && assets.cssBuf, 'text/css; charset=utf-8']
   ];
   const verKey = sanitizeVersionSegment(version);
   let totalBytes = 0;
@@ -365,23 +716,8 @@ async function syncPluginVaultFiles(cos, id, repo, manifestRaw, version, opts = 
   let archivedOk = false;
   let hasMain = false;
 
-  for (const [fn, url, ctype] of specs) {
+  for (const [fn, buf, ctype] of specs) {
     if (deadlineMs > 0 && Date.now() >= deadlineMs) throw new Error('deadline reached');
-    let buf = null;
-    if (fn === 'manifest.json' && manifestRaw) {
-      buf = manifestRaw;
-    } else {
-      try {
-        const r = await politeFetch(url, { maxBytes: 25 * 1048576, timeoutMs: 30000, retries: 2 });
-        if (r.ok && r.buf && r.buf.length > 0) buf = r.buf;
-      } catch { }
-      if (!buf && fn === 'main.js') {
-        try {
-          const fb = await politeFetch(`https://raw.githubusercontent.com/${repo}/HEAD/main.js`, { maxBytes: 25 * 1048576, timeoutMs: 45000, retries: 1 });
-          if (fb.ok && fb.buf && fb.buf.length > 0) buf = fb.buf;
-        } catch { }
-      }
-    }
     if (!buf || !buf.length) continue;
     const latestKey = `vault/${id}/${fn}`;
     await cosPutVerified(cos, latestKey, buf, ctype, 'public, max-age=300', {}, { deadlineMs });
@@ -410,6 +746,7 @@ function computeSyncDiff(officialList, officialStats, existingCatalog) {
   const added = [];
   const updated = [];
   const statsOnly = [];
+  const missingMain = [];
   for (const p of officialList) {
     if (!p || !p.id) continue;
     officialIds.add(p.id);
@@ -417,15 +754,17 @@ function computeSyncDiff(officialList, officialStats, existingCatalog) {
     const dl = Number(st.downloads) || 0;
     const up = Number(st.updated) || 0;
     const old = oldMap.get(p.id);
+    if (old && !old.L) missingMain.push({ p, dl, up, old });
+    const metaChanged = Boolean(old && ((p.name && old.n && p.name !== old.n) || (p.author && old.a && p.author !== old.a)));
     if (!old) added.push({ p, dl, up });
     else if (up > (old.up || 0) || (p.repo && p.repo !== old.r)) updated.push({ p, dl, up, old });
-    else if (dl !== (old.dl || 0)) statsOnly.push({ p, dl, up, old });
+    else if (dl !== (old.dl || 0) || metaChanged) statsOnly.push({ p, dl, up, old });
   }
   const removed = [];
   for (const old of existingCatalog || []) {
     if (!officialIds.has(old.i)) removed.push(old.i);
   }
-  return { added, updated, statsOnly, removed };
+  return { added, updated, statsOnly, removed, missingMain };
 }
 
 function sortTargetsByPriority(targets) {
@@ -586,7 +925,11 @@ async function flushAll(cos, { officialList, officialStats, existingCatalog, dif
   const catalogById = new Map(existingCatalog.map((x) => [x.i, { ...x }]));
   for (const s of diff.statsOnly || []) {
     const e = catalogById.get(s.p.id);
-    if (e) e.dl = s.dl;
+    if (e) {
+      e.dl = s.dl;
+      if (s.p.name) e.n = s.p.name;
+      if (s.p.author) e.a = s.p.author;
+    }
   }
   for (const rid of diff.removed || []) catalogById.delete(rid);
   for (const upd of catalogUpdates || []) {
@@ -655,7 +998,7 @@ async function main() {
   const limit = Math.max(0, Number(args.limit || 0));
   const maxMinutes = Math.max(0, Number(args['max-minutes'] || 35));
   const onlyRaw = String(args.only || 'all').trim().toLowerCase();
-  const scope = (onlyRaw === 'updated' || onlyRaw === 'added') ? onlyRaw : 'all';
+  const scope = (onlyRaw === 'updated' || onlyRaw === 'added' || onlyRaw === 'repair-missing-main') ? onlyRaw : 'all';
   const bootstrapMinDl = Number(args['bootstrap-min-dl'] || 5000);
   const keyFileArg = args['cos-key-file'] ? path.resolve(String(args['cos-key-file'])) : '';
   const startedAt = Date.now();
@@ -713,7 +1056,11 @@ async function main() {
     ...diff.updated.map((x) => ({ kind: 'updated', ...x })),
     ...diff.added.map((x) => ({ kind: 'added', ...x }))
   ]);
-  const scoped = scope === 'all' ? allTargets : allTargets.filter((x) => x.kind === scope);
+  const scoped = scope === 'repair-missing-main'
+    ? [...(diff.missingMain || [])]
+      .map((x) => ({ kind: 'repair-missing-main', ...x }))
+      .sort((a, b) => (Number(b.dl) || 0) - (Number(a.dl) || 0))
+    : (scope === 'all' ? allTargets : allTargets.filter((x) => x.kind === scope));
   const limited = limit > 0 ? scoped.slice(0, limit) : scoped;
   const targets = sliceTargetsForShard(limited, shardSpec);
 
@@ -725,6 +1072,7 @@ async function main() {
     catalogTotal: existingCatalog.length,
     added: diff.added.length,
     updated: diff.updated.length,
+    missingMain: (diff.missingMain || []).length,
     targetCount: targets.length,
     sample: targets.slice(0, 8).map((t) => `${t.p.id}(${t.kind})`)
   }, null, 2));
@@ -734,6 +1082,7 @@ async function main() {
   const catalogUpdates = [];
   const queueUpdates = [];
   const failures = [];
+  const sourceCounts = {};
   let cursor = 0;
   let synced = 0;
   let newImages = 0;
@@ -753,16 +1102,27 @@ async function main() {
       if (!repo) continue;
       try {
         let oldCard = null;
-        if (kind === 'updated') {
+        if (kind === 'updated' || kind === 'repair-missing-main') {
           try {
             const cGot = await cos.get(`data/plugins/${id}.json`);
             if (cGot && cGot.status === 200 && cGot.body) oldCard = JSON.parse(cGot.body.toString('utf8'));
           } catch { }
         }
-        const manifest = await fetchLatestManifest(repo);
-        const manifestJson = manifest ? manifest.json : null;
-        const version = String((manifestJson && manifestJson.version) || (oldCard && oldCard.v) || '').trim();
-        const vaultRes = await syncPluginVaultFiles(cos, id, repo, manifest ? manifest.raw : null, version, { deadlineMs: hardDeadlineMs });
+        const assets = await resolvePluginReleaseAssets(repo, { oldCard, kind, deadlineMs: hardDeadlineMs });
+        const srcKey = assets.source || 'none';
+        sourceCounts[srcKey] = (sourceCounts[srcKey] || 0) + 1;
+        const manifestJson = assets.manifestJson || null;
+        const version = String(assets.version || (manifestJson && manifestJson.version) || (oldCard && oldCard.v) || '').trim();
+        const hasMain = Boolean(assets.mainBuf && assets.mainBuf.length > 0);
+        if (kind === 'repair-missing-main' && !hasMain) {
+          failures.push({ id, error: 'repair: main.js unavailable' });
+          continue;
+        }
+        if (shouldDeferMissingMainUpdate({ kind, oldCard, hasMain })) {
+          failures.push({ id, error: 'main.js unavailable; deferred for retry without advancing up' });
+          continue;
+        }
+        const vaultRes = await uploadPluginVaultAssets(cos, id, assets, version, { deadlineMs: hardDeadlineMs });
         const readme = await fetchLatestReadme(repo);
         let imgs = oldCard && oldCard.imgs;
         if (readme && (!oldCard || !oldCard.oSha || oldCard.oSha !== sha256Str(readme).slice(0, 16))) {
@@ -772,7 +1132,7 @@ async function main() {
         }
         let vers = Array.isArray(oldCard && oldCard.vers) ? oldCard.vers : [];
         if (vaultRes.archivedVersion) {
-          const rawNote = await fetchLatestReleaseNotes(repo, vaultRes.archivedVersion);
+          const rawNote = assets.inlineReleaseNotes || await fetchLatestReleaseNotes(repo, vaultRes.archivedVersion, assets.resolvedTag);
           vers = mergeVersionHistory(vers, {
             v: vaultRes.archivedVersion,
             minV: String((manifestJson && manifestJson.minAppVersion) || ''),
@@ -829,16 +1189,17 @@ async function main() {
       synced,
       failed: failures.length,
       newImages,
+      sources: sourceCounts,
       catalogUpdates,
       queueUpdates,
       failures: failures.slice(0, 20)
     }), 'utf8');
-    console.log('[harvest-shard] DONE', JSON.stringify({ outPath, synced, failed: failures.length, queued: queueUpdates.length, newImages, elapsedSec, timeBudgetReached }));
+    console.log('[harvest-shard] DONE', JSON.stringify({ outPath, synced, failed: failures.length, queued: queueUpdates.length, newImages, sources: sourceCounts, elapsedSec, timeBudgetReached }));
     return;
   }
 
   const flushed = await flushAll(cos, { officialList, officialStats, existingCatalog, diff, catalogUpdates, queueUpdates });
-  console.log('[harvest] DONE', JSON.stringify({ synced, failed: failures.length, newImages, elapsedSec, timeBudgetReached, ...flushed }));
+  console.log('[harvest] DONE', JSON.stringify({ synced, failed: failures.length, newImages, sources: sourceCounts, elapsedSec, timeBudgetReached, ...flushed }));
 }
 
 if (require.main === module) {
@@ -853,6 +1214,11 @@ module.exports = {
   sortTargetsByPriority,
   sliceTargetsForShard,
   buildCardPreservingLocalized,
+  buildTagCandidates,
+  buildTagAssetUrls,
+  extractImageRefs,
+  resolvePluginReleaseAssets,
+  shouldDeferMissingMainUpdate,
   mergeVersionHistory,
   mergeAuditQueue
 };

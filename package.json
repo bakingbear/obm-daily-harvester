@@ -7,7 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "dry-run": "node harvest-daily.js --dry-run --limit=5"
+    "dry-run": "node harvest-daily.js --dry-run --limit=5",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "sharp": "^0.35.6"

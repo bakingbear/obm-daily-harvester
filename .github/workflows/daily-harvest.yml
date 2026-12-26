@@ -14,6 +14,7 @@ on:
           - all
           - updated
           - added
+          - repair-missing-main
       dry_run:
         description: 'Read-only diff check without writing storage'
         required: false
