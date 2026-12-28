@@ -6,7 +6,10 @@ const {
   computeSyncDiff,
   extractImageRefs,
   resolvePluginReleaseAssets,
-  shouldDeferMissingMainUpdate
+  shouldDeferMissingMainUpdate,
+  buildCardPreservingLocalized,
+  classifyHarvestQueueEntry,
+  mergeAuditQueue
 } = require('../harvest-daily');
 
 function makeMockFetch(routes) {
@@ -169,4 +172,134 @@ test('computeSyncDiff classifies added, updated, statsOnly (including name/autho
   assert.deepEqual(diff.statsOnly.map((x) => x.p.id), ['meta-drift']);
   assert.deepEqual(diff.missingMain.map((x) => x.p.id), ['no-main']);
   assert.deepEqual(diff.removed, ['gone']);
+});
+
+test('classifyHarvestQueueEntry: brand-new low-dl plugin always gets needsI18n=true and needsDocs=true', () => {
+  const q = classifyHarvestQueueEntry({
+    id: 'tiny-new',
+    name: 'Tiny New',
+    repo: 'acme/tiny-new',
+    kind: 'added',
+    dl: 15,
+    rank: 9500,
+    oldCard: null,
+    version: '1.0.0',
+    hasMain: true,
+    mainSha: 'abc1234567890000',
+    vaultSize: 1200,
+    hasExistingPack: false,
+    needsDocs: true,
+    docChangeTypes: ['desc', 'readme'],
+    bootstrapMinDl: 5000,
+    bootstrapNewPlugins: true
+  });
+  assert.ok(q);
+  assert.equal(q.needsI18n, true);
+  assert.equal(q.needsDocs, true);
+  assert.equal(q.priority, 'P1');
+  assert.equal(q.needsRealAudit, false);
+  assert.equal(q.isTop300, false);
+  assert.ok(q.changeTypes.includes('newPlugin'));
+  assert.ok(q.changeTypes.includes('code'));
+  assert.ok(q.reasons.includes('server_i18n_new_plugin'));
+});
+
+test('classifyHarvestQueueEntry: Top 300 code change elevates to P0 + needsRealAudit=true', () => {
+  const q = classifyHarvestQueueEntry({
+    id: 'hot-plugin',
+    name: 'Hot Plugin',
+    repo: 'acme/hot',
+    kind: 'updated',
+    dl: 80000,
+    rank: 18,
+    oldCard: { v: '1.0.0', mainSha: 'oldsha0000000001', z: 5000 },
+    version: '1.1.0',
+    hasMain: true,
+    mainSha: 'newsha0000000002',
+    vaultSize: 5200,
+    hasExistingPack: true,
+    needsDocs: true,
+    docChangeTypes: ['releaseNote']
+  });
+  assert.ok(q);
+  assert.equal(q.isTop300, true);
+  assert.equal(q.priority, 'P0');
+  assert.equal(q.codeChanged, true);
+  assert.equal(q.needsI18n, true);
+  assert.equal(q.needsRealAudit, true);
+  assert.equal(q.prevVersion, '1.0.0');
+  assert.ok(q.reasons.includes('top300_code_changed'));
+});
+
+test('classifyHarvestQueueEntry: Top 300 readme-only update skips needsI18n and real audit', () => {
+  const q = classifyHarvestQueueEntry({
+    id: 'readme-only',
+    name: 'Readme Only',
+    repo: 'acme/readme',
+    kind: 'updated',
+    dl: 80000,
+    rank: 18,
+    oldCard: { v: '1.0.0', mainSha: 'samesha000000001', z: 5000 },
+    version: '1.0.0',
+    hasMain: true,
+    mainSha: 'samesha000000001',
+    vaultSize: 5000,
+    hasExistingPack: true,
+    needsDocs: true,
+    docChangeTypes: ['readme']
+  });
+  assert.ok(q);
+  assert.equal(q.codeChanged, false);
+  assert.equal(q.needsI18n, false);
+  assert.equal(q.needsDocs, true);
+  assert.equal(q.needsRealAudit, false);
+  assert.equal(q.priority, 'P2');
+  assert.deepEqual(q.changeTypes, ['readme']);
+});
+
+test('classifyHarvestQueueEntry fallback without mainSha + mergeAuditQueue unions changeTypes', () => {
+  const built = buildCardPreservingLocalized({
+    p: { id: 'legacy', name: 'Legacy', author: 'A', description: 'desc', repo: 'u/legacy' },
+    oldCard: { v: '1.0.0', z: 4000 },
+    manifestJson: { version: '1.1.0' },
+    dl: 1000,
+    up: 200,
+    vaultRes: { hasMain: true, size: 4200 },
+    readme: '# hi',
+    imgs: undefined,
+    vers: [],
+    mainSha: 'sha1111222233334'
+  });
+  assert.equal(built.card.mainSha, 'sha1111222233334');
+  assert.ok(built.docChangeTypes.includes('readme'));
+
+  const qLegacy = classifyHarvestQueueEntry({
+    id: 'legacy',
+    name: 'Legacy',
+    kind: 'updated',
+    dl: 1000,
+    rank: 500,
+    oldCard: { v: '1.0.0', z: 4000 },
+    version: '1.1.0',
+    hasMain: true,
+    mainSha: 'sha1111222233334',
+    vaultSize: 4200,
+    hasExistingPack: true,
+    needsDocs: true,
+    docChangeTypes: ['readme']
+  });
+  assert.equal(qLegacy.codeChanged, true);
+  assert.equal(qLegacy.needsI18n, true);
+
+  const merged = mergeAuditQueue(
+    [{ id: 'legacy', priority: 'P2', dl: 1000, changeTypes: ['readme'], isTop300: false, needsDocs: true, needsI18n: false, updatedAt: '2026-12-28T00:00:00Z' }],
+    [{ id: 'legacy', priority: 'P0', dl: 1500, rank: 120, changeTypes: ['code'], isTop300: true, needsDocs: false, needsI18n: true, needsRealAudit: true, updatedAt: '2026-12-28T01:00:00Z' }],
+    { nowMs: Date.parse('2026-12-28T02:00:00Z') }
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].priority, 'P0');
+  assert.equal(merged[0].isTop300, true);
+  assert.equal(merged[0].rank, 120);
+  assert.equal(merged[0].needsRealAudit, true);
+  assert.deepEqual(merged[0].changeTypes.sort(), ['code', 'readme']);
 });

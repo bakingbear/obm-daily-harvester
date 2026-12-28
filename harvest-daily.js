@@ -795,7 +795,7 @@ function sliceTargetsForShard(targets, shardSpec) {
   return targets.filter((_, i) => (i % shardSpec.total) === shardSpec.index);
 }
 
-function buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultRes, readme, imgs, vers }) {
+function buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultRes, readme, imgs, vers, mainSha = '' }) {
   const id = p.id;
   const version = String((manifestJson && manifestJson.version) || (oldCard && oldCard.v) || '').trim();
   const minV = String((manifestJson && manifestJson.minAppVersion) || (oldCard && oldCard.minV) || '').trim();
@@ -809,6 +809,11 @@ function buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultR
   const hasRawNote = Array.isArray(vers) && vers[0] && Boolean(vers[0].rawNote) && !hasZh(vers[0].note);
   const fundingUrl = manifestJson && typeof manifestJson.fundingUrl === 'string' ? manifestJson.fundingUrl : (oldCard && oldCard.f);
   const authorUrl = manifestJson && typeof manifestJson.authorUrl === 'string' ? manifestJson.authorUrl : (oldCard && oldCard.au);
+  const nextMainSha = mainSha || (oldCard && oldCard.mainSha) || '';
+  const docChangeTypes = [];
+  if (needDesc) docChangeTypes.push('desc');
+  if (readmeChanged) docChangeTypes.push('readme');
+  if (hasRawNote) docChangeTypes.push('releaseNote');
 
   const card = {
     i: id,
@@ -829,6 +834,7 @@ function buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultR
     ...(oldCard && oldCard.an ? { an: oldCard.an } : {}),
     ...(imgs ? { imgs } : (oldCard && oldCard.imgs ? { imgs: oldCard.imgs } : {})),
     oSha: newOSha || (oldCard && oldCard.oSha) || '',
+    ...(nextMainSha ? { mainSha: nextMainSha } : {}),
     ...(oldCard && oldCard.zhSha ? { zhSha: oldCard.zhSha } : (oldCard && hasZh(oldCard.zh) && oldCard.oSha ? { zhSha: oldCard.oSha } : {})),
     ...(newDSha ? { dSha: newDSha } : (oldCard && oldCard.dSha ? { dSha: oldCard.dSha } : {})),
     ...(needDesc && p.description ? { enDesc: p.description, needsDesc: true } : {}),
@@ -837,7 +843,104 @@ function buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultR
     ...(Array.isArray(vers) && vers.length > 0 ? { vers } : {}),
     ...(oldCard && oldCard.uiSig ? { uiSig: oldCard.uiSig } : {})
   };
-  return { card, needsDocs: Boolean(needDesc || readmeChanged || hasRawNote) };
+  return { card, needsDocs: Boolean(docChangeTypes.length > 0), docChangeTypes };
+}
+
+function classifyHarvestQueueEntry({
+  id,
+  name = '',
+  repo = '',
+  kind = 'updated',
+  dl = 0,
+  rank = 0,
+  oldCard = null,
+  version = '',
+  hasMain = false,
+  mainSha = '',
+  vaultSize = 0,
+  hasExistingPack = false,
+  needsDocs = false,
+  docChangeTypes = [],
+  bootstrapMinDl = 5000,
+  bootstrapNewPlugins = true,
+  nowIso = new Date().toISOString()
+} = {}) {
+  const rankNum = Number(rank) || 0;
+  const isTop300 = Number.isInteger(rankNum) && rankNum > 0 && rankNum <= 300;
+  const prevVersion = String((oldCard && oldCard.v) || '').trim();
+  const prevMainSha = String((oldCard && oldCard.mainSha) || '').trim();
+  const curMainSha = String(mainSha || '').trim();
+
+  let codeChanged = false;
+  if (kind === 'added') {
+    codeChanged = Boolean(hasMain);
+  } else if (hasMain && prevMainSha && curMainSha) {
+    codeChanged = prevMainSha !== curMainSha;
+  } else {
+    codeChanged = Boolean(
+      hasMain && (
+        !oldCard ||
+        !prevVersion ||
+        (version && version !== prevVersion) ||
+        (vaultSize > 0 && Number(oldCard.z) > 0 && vaultSize !== Number(oldCard.z))
+      )
+    );
+  }
+
+  const changeSet = new Set();
+  if (kind === 'added') changeSet.add('newPlugin');
+  if (codeChanged) changeSet.add('code');
+  for (const t of Array.isArray(docChangeTypes) ? docChangeTypes : []) {
+    if (t) changeSet.add(String(t));
+  }
+  const changeTypes = [...changeSet];
+
+  const needsI18n = Boolean(
+    hasMain && (
+      (kind === 'added' && bootstrapNewPlugins) ||
+      (hasExistingPack && codeChanged) ||
+      (!hasExistingPack && bootstrapMinDl > 0 && dl >= bootstrapMinDl)
+    )
+  );
+  if (!needsI18n && !needsDocs) return null;
+
+  let priority = 'P2';
+  if (needsI18n && (isTop300 || (hasExistingPack && dl >= 100000))) {
+    priority = 'P0';
+  } else if (needsI18n) {
+    priority = 'P1';
+  }
+  const needsRealAudit = Boolean(needsI18n && (isTop300 || (hasExistingPack && dl >= 100000)));
+  const reasons = [];
+  if (needsI18n) {
+    if (kind === 'added') reasons.push('server_i18n_new_plugin');
+    else if (hasExistingPack) reasons.push('server_i18n_delta_deferred');
+    else reasons.push('server_i18n_bootstrap_deferred');
+  }
+  if (needsDocs) reasons.push('server_docs_deferred');
+  if (isTop300 && codeChanged) reasons.push('top300_code_changed');
+
+  return {
+    id,
+    name: name || id,
+    kind,
+    rank: rankNum > 0 ? rankNum : 0,
+    isTop300,
+    priority,
+    dl: Number(dl) || 0,
+    repo: repo || '',
+    catalogVersion: version || '',
+    prevVersion,
+    mainSha: curMainSha,
+    codeChanged,
+    changeTypes,
+    cosMainKey: `vault/${id}/main.js`,
+    needsI18n,
+    needsDocs: Boolean(needsDocs),
+    needsRealAudit,
+    reasons,
+    updatedAt: nowIso
+  };
 }
 
 function mergeAuditQueue(existingItems, incomingItems, { maxItems = 400, maxAgeDays = 14, nowMs = Date.now() } = {}) {
@@ -869,14 +972,28 @@ function mergeAuditQueue(existingItems, incomingItems, { maxItems = 400, maxAgeD
     const newerTs = Number.isFinite(ts) ? ts : nowMs;
     const prevTs = prev.updatedAt ? Date.parse(prev.updatedAt) : 0;
     const versionChanged = Boolean(raw.catalogVersion && prev.catalogVersion && raw.catalogVersion !== prev.catalogVersion);
+    const prevRankVal = Number(prev.rank) || 0;
+    const rawRankVal = Number(raw.rank) || 0;
+    const mergedRank = (prevRankVal > 0 && rawRankVal > 0) ? Math.min(prevRankVal, rawRankVal) : (rawRankVal || prevRankVal || 0);
     const merged = {
       ...prev,
       ...(newerTs >= prevTs ? raw : prev),
       id,
+      kind: (prev.kind === 'added' || raw.kind === 'added') ? 'added' : (raw.kind || prev.kind || 'updated'),
+      rank: mergedRank,
+      isTop300: Boolean(prev.isTop300 || raw.isTop300),
       priority: nextRank <= prevRank ? (prioRank[raw.priority] !== undefined ? raw.priority : prev.priority) : prev.priority,
       dl: Math.max(Number(prev.dl) || 0, Number(raw.dl) || 0),
+      prevVersion: (newerTs >= prevTs ? (raw.prevVersion || prev.prevVersion) : (prev.prevVersion || raw.prevVersion)) || '',
+      mainSha: (newerTs >= prevTs ? (raw.mainSha || prev.mainSha) : (prev.mainSha || raw.mainSha)) || '',
+      codeChanged: Boolean(prev.codeChanged || raw.codeChanged),
+      changeTypes: [...new Set([
+        ...(Array.isArray(prev.changeTypes) ? prev.changeTypes.map(String) : []),
+        ...(Array.isArray(raw.changeTypes) ? raw.changeTypes.map(String) : [])
+      ])],
       needsI18n: Boolean(prev.needsI18n || raw.needsI18n),
       needsDocs: Boolean(prev.needsDocs || raw.needsDocs),
+      needsRealAudit: Boolean(prev.needsRealAudit || raw.needsRealAudit),
       reasons: [...new Set([...(prev.reasons || []), ...(Array.isArray(raw.reasons) ? raw.reasons.map(String) : [])])],
       updatedAt: newerTs >= prevTs ? (raw.updatedAt || new Date(nowMs).toISOString()) : prev.updatedAt
     };
@@ -893,6 +1010,8 @@ function mergeAuditQueue(existingItems, incomingItems, { maxItems = 400, maxAgeD
     .sort((a, b) => {
       const rp = (prioRank[a.priority] !== undefined ? prioRank[a.priority] : 9) - (prioRank[b.priority] !== undefined ? prioRank[b.priority] : 9);
       if (rp !== 0) return rp;
+      const topDiff = (b.isTop300 ? 1 : 0) - (a.isTop300 ? 1 : 0);
+      if (topDiff !== 0) return topDiff;
       const dlDiff = (Number(b.dl) || 0) - (Number(a.dl) || 0);
       if (dlDiff !== 0) return dlDiff;
       return (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0);
@@ -1000,6 +1119,7 @@ async function main() {
   const onlyRaw = String(args.only || 'all').trim().toLowerCase();
   const scope = (onlyRaw === 'updated' || onlyRaw === 'added' || onlyRaw === 'repair-missing-main') ? onlyRaw : 'all';
   const bootstrapMinDl = Number(args['bootstrap-min-dl'] || 5000);
+  const bootstrapNewPlugins = !args['no-bootstrap-new'];
   const keyFileArg = args['cos-key-file'] ? path.resolve(String(args['cos-key-file'])) : '';
   const startedAt = Date.now();
   const hardDeadlineMs = maxMinutes > 0 ? startedAt + maxMinutes * 60000 : 0;
@@ -1051,6 +1171,16 @@ async function main() {
       if (idx && idx.plugins) i18nPlugins = idx.plugins;
     }
   } catch { }
+
+  const rankById = new Map();
+  const sortedByDl = [...officialList].sort((a, b) => {
+    const da = Number((officialStats[a.id] && officialStats[a.id].downloads) || 0);
+    const db = Number((officialStats[b.id] && officialStats[b.id].downloads) || 0);
+    return db - da;
+  });
+  for (let i = 0; i < sortedByDl.length; i++) {
+    if (sortedByDl[i] && sortedByDl[i].id) rankById.set(sortedByDl[i].id, i + 1);
+  }
 
   const allTargets = sortTargetsByPriority([
     ...diff.updated.map((x) => ({ kind: 'updated', ...x })),
@@ -1142,29 +1272,32 @@ async function main() {
             ...(rawNote ? { rawNote } : {})
           });
         }
-        const { card, needsDocs } = buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultRes, readme, imgs, vers });
+        const mainSha = hasMain ? sha256Str(assets.mainBuf).slice(0, 16) : '';
+        const { card, needsDocs, docChangeTypes } = buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultRes, readme, imgs, vers, mainSha });
         await cosPutVerified(cos, `data/plugins/${id}.json`, Buffer.from(JSON.stringify(card), 'utf8'), 'application/json; charset=utf-8', 'public, max-age=300', {}, { deadlineMs: hardDeadlineMs });
         catalogUpdates.push({ i: id, n: card.n, a: card.a, d: card.d, dl: card.dl, up: card.up, v: card.v, L: card.L, m: card.m, r: card.r });
 
         const hasExistingPack = Boolean(i18nPlugins[id]);
-        const needsI18n = Boolean(vaultRes.hasMain && (hasExistingPack || (bootstrapMinDl > 0 && dl >= bootstrapMinDl)));
-        if (needsI18n || needsDocs) {
-          const reasons = [];
-          if (needsI18n) reasons.push(hasExistingPack ? 'server_i18n_delta_deferred' : 'server_i18n_bootstrap_deferred');
-          if (needsDocs) reasons.push('server_docs_deferred');
-          queueUpdates.push({
-            id,
-            name: card.n,
-            priority: hasExistingPack ? (dl >= 100000 ? 'P0' : 'P1') : 'P2',
-            dl,
-            repo,
-            catalogVersion: version,
-            cosMainKey: `vault/${id}/main.js`,
-            needsI18n,
-            needsDocs,
-            reasons,
-            updatedAt: new Date().toISOString()
-          });
+        const qEntry = classifyHarvestQueueEntry({
+          id,
+          name: card.n,
+          repo,
+          kind,
+          dl,
+          rank: rankById.get(id) || 0,
+          oldCard,
+          version,
+          hasMain: Boolean(vaultRes.hasMain),
+          mainSha,
+          vaultSize: vaultRes.size || 0,
+          hasExistingPack,
+          needsDocs,
+          docChangeTypes,
+          bootstrapMinDl,
+          bootstrapNewPlugins
+        });
+        if (qEntry) {
+          queueUpdates.push(qEntry);
         }
         synced++;
         if (synced % 25 === 0 || synced === targets.length) {
@@ -1214,6 +1347,7 @@ module.exports = {
   sortTargetsByPriority,
   sliceTargetsForShard,
   buildCardPreservingLocalized,
+  classifyHarvestQueueEntry,
   buildTagCandidates,
   buildTagAssetUrls,
   extractImageRefs,
