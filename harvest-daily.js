@@ -12,6 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const sharp = require('sharp');
 const { Cos, loadCreds } = require('./lib/cos');
 const { validateImage, urlHash, TYPES, parseArgs } = require('./lib/image-utils');
@@ -139,28 +140,40 @@ function isMatchingHead(headRes, buf, contentType) {
   return null;
 }
 
+function decodeJsonBody(buf) {
+  let raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || '');
+  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+    raw = zlib.gunzipSync(raw);
+  }
+  return JSON.parse(raw.toString('utf8'));
+}
+
 async function cosPutVerified(cos, key, buf, contentType, cacheControl, extraHeaders = {}, opts = {}) {
   const deadlineMs = Number(opts.deadlineMs) || 0;
   const checkDeadline = () => {
     if (deadlineMs > 0 && Date.now() >= deadlineMs) throw new Error('deadline reached');
   };
+  const useGzip = Boolean(opts && opts.gzip);
+  const wireBuf = useGzip ? zlib.gzipSync(buf, { level: 9 }) : buf;
+  const mergedExtra = Object.assign(useGzip ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding' } : {}, extraHeaders);
   const doUpload = async () => {
     try {
       const pre = await cos.head(key);
-      if (isMatchingHead(pre, buf, contentType) === true) return;
-      if (extraHeaders && extraHeaders['x-cos-forbid-overwrite'] === 'true' && pre && pre.status === 200) {
-        if (Number(pre.headers['content-length']) === buf.length) return;
+      const encOk = !useGzip || /\bgzip\b/i.test(String((pre && pre.headers && pre.headers['content-encoding']) || ''));
+      if (encOk && isMatchingHead(pre, wireBuf, contentType) === true) return;
+      if (mergedExtra && mergedExtra['x-cos-forbid-overwrite'] === 'true' && pre && pre.status === 200) {
+        if (encOk && Number(pre.headers['content-length']) === wireBuf.length) return;
       }
     } catch { }
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       checkDeadline();
       try {
-        if (buf.length >= MULTIPART_THRESHOLD && typeof cos.putMultipart === 'function') {
-          await cos.putMultipart(key, buf, {
+        if (wireBuf.length >= MULTIPART_THRESHOLD && typeof cos.putMultipart === 'function') {
+          await cos.putMultipart(key, wireBuf, {
             contentType,
             cacheControl,
-            extraHeaders,
+            extraHeaders: mergedExtra,
             partSize: MULTIPART_PART_SIZE,
             partConc: 3,
             partTimeout: 75000,
@@ -170,18 +183,19 @@ async function cosPutVerified(cos, key, buf, contentType, cacheControl, extraHea
           const put = await cos.request({
             method: 'PUT',
             key,
-            body: buf,
+            body: wireBuf,
             headers: Object.assign({
               'content-type': contentType,
-              'content-length': buf.length
-            }, cacheControl ? { 'cache-control': cacheControl } : {}, extraHeaders),
+              'content-length': wireBuf.length
+            }, cacheControl ? { 'cache-control': cacheControl } : {}, mergedExtra),
             timeout: 60000
           });
-          if (put.status === 409 && extraHeaders && extraHeaders['x-cos-forbid-overwrite'] === 'true') return;
+          if (put.status === 409 && mergedExtra && mergedExtra['x-cos-forbid-overwrite'] === 'true') return;
           if (put.status !== 200) throw new Error(`PUT ${key} -> HTTP ${put.status}`);
         }
         const hd = await cos.head(key);
-        if (hd.status === 200 && Number(hd.headers['content-length']) === buf.length) return;
+        const encOk = !useGzip || !hd.headers || !hd.headers['content-encoding'] || /\bgzip\b/i.test(String(hd.headers['content-encoding']));
+        if (hd.status === 200 && Number(hd.headers['content-length']) === wireBuf.length && encOk) return;
         throw new Error(`HEAD verify failed for ${key}`);
       } catch (e) {
         if (attempt >= maxAttempts || /deadline reached/.test(e.message)) throw e;
@@ -189,7 +203,7 @@ async function cosPutVerified(cos, key, buf, contentType, cacheControl, extraHea
       }
     }
   };
-  if (buf.length >= LARGE_UPLOAD_THRESHOLD) return limitLargeUpload(doUpload);
+  if (wireBuf.length >= LARGE_UPLOAD_THRESHOLD) return limitLargeUpload(doUpload);
   return doUpload();
 }
 
@@ -846,6 +860,30 @@ function buildCardPreservingLocalized({ p, oldCard, manifestJson, dl, up, vaultR
   return { card, needsDocs: Boolean(docChangeTypes.length > 0), docChangeTypes };
 }
 
+const KNOWN_NATIVE_ZH_IDS = new Set([
+  'obsidian-excalidraw-plugin',
+  'sheet-plus',
+  'remotely-save',
+  'project-manager',
+  'chinese-plugin-market',
+  'obsidian-kanban',
+  'editing-toolbar',
+  'notebook-navigator',
+  'password-protection',
+  'obsidian-quiet-outline',
+  'obsidian-tagfolder',
+  'obsidian-weread-plugin',
+  'attachment-management',
+  'obsidian-export-image',
+  'typewriter-mode',
+  'media-extended',
+  'pretty-properties',
+  'journals',
+  'obsidian-leaflet-plugin',
+  'vscode-editor',
+  'smart-second-brain'
+]);
+
 function classifyHarvestQueueEntry({
   id,
   name = '',
@@ -895,11 +933,12 @@ function classifyHarvestQueueEntry({
   }
   const changeTypes = [...changeSet];
 
+  const isKnownNativeZh = !hasExistingPack && KNOWN_NATIVE_ZH_IDS.has(id);
   const needsI18n = Boolean(
-    hasMain && (
+    hasMain && !isKnownNativeZh && (
       (kind === 'added' && bootstrapNewPlugins) ||
       (hasExistingPack && codeChanged) ||
-      (!hasExistingPack && bootstrapMinDl > 0 && dl >= bootstrapMinDl)
+      (!hasExistingPack && codeChanged && bootstrapMinDl > 0 && dl >= bootstrapMinDl)
     )
   );
   if (!needsI18n && !needsDocs) return null;
@@ -943,7 +982,7 @@ function classifyHarvestQueueEntry({
   };
 }
 
-function mergeAuditQueue(existingItems, incomingItems, { maxItems = 400, maxAgeDays = 14, nowMs = Date.now() } = {}) {
+function mergeAuditQueue(existingItems, incomingItems, { maxItems = 800, maxAgeDays = 14, nowMs = Date.now() } = {}) {
   const prioRank = { P0: 0, P1: 1, P2: 2 };
   const maxAgeMs = Math.max(1, Number(maxAgeDays) || 14) * 86400000;
   const byId = new Map();
@@ -1016,7 +1055,7 @@ function mergeAuditQueue(existingItems, incomingItems, { maxItems = 400, maxAgeD
       if (dlDiff !== 0) return dlDiff;
       return (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0);
     })
-    .slice(0, Math.max(1, Number(maxItems) || 400));
+    .slice(0, Math.max(1, Number(maxItems) || 800));
 }
 
 function collectDeltaFiles(dir) {
@@ -1060,7 +1099,7 @@ async function flushAll(cos, { officialList, officialStats, existingCatalog, dif
   }
   const catalogJson = JSON.stringify(nextCatalog);
   const catalogSha = sha256Str(catalogJson).slice(0, 16);
-  await cosPutVerified(cos, 'data/catalog.json', Buffer.from(catalogJson, 'utf8'), 'application/json; charset=utf-8', 'public, max-age=300');
+  await cosPutVerified(cos, 'data/catalog.json', Buffer.from(catalogJson, 'utf8'), 'application/json; charset=utf-8', 'public, max-age=300', {}, { gzip: true });
 
   let queueCount = 0;
   if (Array.isArray(queueUpdates) && queueUpdates.length > 0) {
@@ -1068,7 +1107,7 @@ async function flushAll(cos, { officialList, officialStats, existingCatalog, dif
     try {
       const qGot = await cos.get('data/health/fui-audit-queue.json');
       if (qGot && qGot.status === 200 && qGot.body) {
-        const parsed = JSON.parse(qGot.body.toString('utf8'));
+        const parsed = decodeJsonBody(qGot.body);
         if (Array.isArray(parsed && parsed.items)) existingQueue = parsed.items;
       }
     } catch { }
@@ -1085,7 +1124,7 @@ async function flushAll(cos, { officialList, officialStats, existingCatalog, dif
   let prevManifest = null;
   try {
     const mGot = await cos.get('data/manifest.json');
-    if (mGot && mGot.status === 200 && mGot.body) prevManifest = JSON.parse(mGot.body.toString('utf8'));
+    if (mGot && mGot.status === 200 && mGot.body) prevManifest = decodeJsonBody(mGot.body);
   } catch { }
   if (!prevManifest || typeof prevManifest !== 'object') {
     throw new Error('Existing data/manifest.json missing; refusing to overwrite blindly');
@@ -1138,7 +1177,7 @@ async function main() {
 
   const catGot = await cos.get('data/catalog.json');
   if (!catGot || catGot.status !== 200) throw new Error(`Failed reading data/catalog.json: HTTP ${catGot && catGot.status}`);
-  const existingCatalog = JSON.parse(catGot.body.toString('utf8'));
+  const existingCatalog = decodeJsonBody(catGot.body);
   if (!Array.isArray(existingCatalog) || existingCatalog.length < 8000) {
     throw new Error('Existing catalog.json looks invalid; aborting');
   }
@@ -1167,7 +1206,7 @@ async function main() {
   try {
     const iGot = await cos.get('data/i18n/index.json');
     if (iGot && iGot.status === 200 && iGot.body) {
-      const idx = JSON.parse(iGot.body.toString('utf8'));
+      const idx = decodeJsonBody(iGot.body);
       if (idx && idx.plugins) i18nPlugins = idx.plugins;
     }
   } catch { }
@@ -1354,5 +1393,8 @@ module.exports = {
   resolvePluginReleaseAssets,
   shouldDeferMissingMainUpdate,
   mergeVersionHistory,
-  mergeAuditQueue
+  mergeAuditQueue,
+  decodeJsonBody,
+  cosPutVerified,
+  KNOWN_NATIVE_ZH_IDS
 };

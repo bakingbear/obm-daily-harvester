@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const zlib = require('node:zlib');
 const {
   computeSyncDiff,
   extractImageRefs,
@@ -9,7 +10,10 @@ const {
   shouldDeferMissingMainUpdate,
   buildCardPreservingLocalized,
   classifyHarvestQueueEntry,
-  mergeAuditQueue
+  mergeAuditQueue,
+  decodeJsonBody,
+  cosPutVerified,
+  KNOWN_NATIVE_ZH_IDS
 } = require('../harvest-daily');
 
 function makeMockFetch(routes) {
@@ -302,4 +306,98 @@ test('classifyHarvestQueueEntry fallback without mainSha + mergeAuditQueue union
   assert.equal(merged[0].rank, 120);
   assert.equal(merged[0].needsRealAudit, true);
   assert.deepEqual(merged[0].changeTypes.sort(), ['code', 'readme']);
+});
+
+test('decodeJsonBody & cosPutVerified({ gzip: true }) round-trip gzip payload and headers', async () => {
+  const sample = [{ i: 'demo', n: 'Demo', dl: 100 }];
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(sample), 'utf8'));
+  assert.deepEqual(decodeJsonBody(gz), sample);
+  assert.deepEqual(decodeJsonBody(Buffer.from(JSON.stringify(sample), 'utf8')), sample);
+
+  const stored = new Map();
+  const storedHeaders = new Map();
+  const mockCos = {
+    async head(k) {
+      if (!stored.has(k)) return { status: 404, headers: {} };
+      const h = storedHeaders.get(k) || {};
+      return { status: 200, headers: { 'content-length': String(stored.get(k).length), ...(h['content-encoding'] ? { 'content-encoding': h['content-encoding'] } : {}) } };
+    },
+    async request({ method, key, body, headers }) {
+      if (method === 'PUT') {
+        stored.set(key, Buffer.from(body));
+        storedHeaders.set(key, { ...(headers || {}) });
+        return { status: 200 };
+      }
+      return { status: 404 };
+    }
+  };
+  await cosPutVerified(mockCos, 'data/catalog.json', Buffer.from(JSON.stringify(sample), 'utf8'), 'application/json; charset=utf-8', 'public, max-age=300', {}, { gzip: true });
+  const wire = stored.get('data/catalog.json');
+  assert.equal(wire[0], 0x1f);
+  assert.equal(wire[1], 0x8b);
+  assert.equal(storedHeaders.get('data/catalog.json')['content-encoding'], 'gzip');
+  assert.deepEqual(decodeJsonBody(wire), sample);
+});
+
+test('classifyHarvestQueueEntry exempts known native-zh Top 300 plugins from P0/needsRealAudit', () => {
+  assert.ok(KNOWN_NATIVE_ZH_IDS.has('obsidian-excalidraw-plugin'));
+  assert.ok(KNOWN_NATIVE_ZH_IDS.has('obsidian-kanban'));
+  const q = classifyHarvestQueueEntry({
+    id: 'obsidian-excalidraw-plugin',
+    name: 'Excalidraw',
+    kind: 'updated',
+    dl: 9500000,
+    rank: 1,
+    oldCard: { v: '2.0.0', mainSha: 'old1' },
+    version: '2.1.0',
+    hasMain: true,
+    mainSha: 'new2',
+    vaultSize: 9000000,
+    hasExistingPack: false,
+    needsDocs: true,
+    docChangeTypes: ['releaseNote']
+  });
+  assert.ok(q);
+  assert.equal(q.needsI18n, false);
+  assert.equal(q.needsRealAudit, false);
+  assert.equal(q.priority, 'P2');
+  assert.equal(q.needsDocs, true);
+});
+
+test('classifyHarvestQueueEntry skips needsI18n on unpacked high-dl plugin when only readme changed', () => {
+  const q = classifyHarvestQueueEntry({
+    id: 'unpacked-high-dl',
+    name: 'Unpacked High DL',
+    kind: 'updated',
+    dl: 25000,
+    rank: 250,
+    oldCard: { v: '1.0.0', mainSha: 'same123456789012', z: 2000 },
+    version: '1.0.0',
+    hasMain: true,
+    mainSha: 'same123456789012',
+    vaultSize: 2000,
+    hasExistingPack: false,
+    needsDocs: true,
+    docChangeTypes: ['readme']
+  });
+  assert.ok(q);
+  assert.equal(q.codeChanged, false);
+  assert.equal(q.needsI18n, false);
+  assert.equal(q.needsRealAudit, false);
+  assert.equal(q.needsDocs, true);
+  assert.equal(q.priority, 'P2');
+});
+
+test('mergeAuditQueue default maxItems accommodates 500 items without truncating at 400', () => {
+  const nowIso = '2026-12-29T00:00:00Z';
+  const items = Array.from({ length: 500 }, (_, i) => ({
+    id: `plugin-${i}`,
+    priority: 'P2',
+    dl: 1000 - i,
+    needsI18n: false,
+    needsDocs: true,
+    updatedAt: nowIso
+  }));
+  const merged = mergeAuditQueue([], items, { nowMs: Date.parse(nowIso) });
+  assert.equal(merged.length, 500);
 });
