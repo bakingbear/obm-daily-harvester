@@ -899,7 +899,7 @@ function classifyHarvestQueueEntry({
   hasExistingPack = false,
   needsDocs = false,
   docChangeTypes = [],
-  bootstrapMinDl = 5000,
+  bootstrapMinDl = 0,
   bootstrapNewPlugins = true,
   nowIso = new Date().toISOString()
 } = {}) {
@@ -938,7 +938,7 @@ function classifyHarvestQueueEntry({
     hasMain && !isKnownNativeZh && (
       (kind === 'added' && bootstrapNewPlugins) ||
       (hasExistingPack && codeChanged) ||
-      (!hasExistingPack && codeChanged && bootstrapMinDl > 0 && dl >= bootstrapMinDl)
+      (!hasExistingPack && codeChanged && Number.isFinite(bootstrapMinDl) && bootstrapMinDl >= 0 && dl >= bootstrapMinDl)
     )
   );
   if (!needsI18n && !needsDocs) return null;
@@ -1157,7 +1157,7 @@ async function main() {
   const maxMinutes = Math.max(0, Number(args['max-minutes'] || 35));
   const onlyRaw = String(args.only || 'all').trim().toLowerCase();
   const scope = (onlyRaw === 'updated' || onlyRaw === 'added' || onlyRaw === 'repair-missing-main') ? onlyRaw : 'all';
-  const bootstrapMinDl = Number(args['bootstrap-min-dl'] || 5000);
+  const bootstrapMinDl = args['bootstrap-min-dl'] !== undefined ? Number(args['bootstrap-min-dl']) : 0;
   const bootstrapNewPlugins = !args['no-bootstrap-new'];
   const keyFileArg = args['cos-key-file'] ? path.resolve(String(args['cos-key-file'])) : '';
   const startedAt = Date.now();

@@ -261,6 +261,91 @@ test('classifyHarvestQueueEntry: Top 300 readme-only update skips needsI18n and 
   assert.deepEqual(q.changeTypes, ['readme']);
 });
 
+test('classifyHarvestQueueEntry: default bootstrapMinDl=0 queues updated low-dl plugin on code change', () => {
+  const updCode = classifyHarvestQueueEntry({
+    id: 'tiny-updated',
+    name: 'Tiny Updated',
+    repo: 'acme/tiny-updated',
+    kind: 'updated',
+    dl: 12,
+    rank: 9800,
+    oldCard: { v: '1.0.0', mainSha: 'oldsha0000000001', z: 1200 },
+    version: '1.0.1',
+    hasMain: true,
+    mainSha: 'newsha0000000002',
+    vaultSize: 1300,
+    hasExistingPack: false,
+    needsDocs: true,
+    docChangeTypes: ['releaseNote']
+  });
+  assert.ok(updCode);
+  assert.equal(updCode.needsI18n, true);
+  assert.equal(updCode.priority, 'P1');
+  assert.ok(updCode.reasons.includes('server_i18n_bootstrap_deferred'));
+
+  const updDocsOnly = classifyHarvestQueueEntry({
+    id: 'tiny-docs-only',
+    name: 'Tiny Docs Only',
+    repo: 'acme/tiny-docs-only',
+    kind: 'updated',
+    dl: 12,
+    rank: 9800,
+    oldCard: { v: '1.0.0', mainSha: 'samesha000000001', z: 1200 },
+    version: '1.0.0',
+    hasMain: true,
+    mainSha: 'samesha000000001',
+    vaultSize: 1200,
+    hasExistingPack: false,
+    needsDocs: true,
+    docChangeTypes: ['readme']
+  });
+  assert.ok(updDocsOnly);
+  assert.equal(updDocsOnly.needsI18n, false);
+  assert.equal(updDocsOnly.priority, 'P2');
+
+  const disabled = classifyHarvestQueueEntry({
+    id: 'tiny-disabled',
+    name: 'Tiny Disabled',
+    repo: 'acme/tiny-disabled',
+    kind: 'updated',
+    dl: 12,
+    rank: 9800,
+    oldCard: { v: '1.0.0', mainSha: 'oldsha0000000001', z: 1200 },
+    version: '1.0.1',
+    hasMain: true,
+    mainSha: 'newsha0000000002',
+    vaultSize: 1300,
+    hasExistingPack: false,
+    needsDocs: true,
+    docChangeTypes: ['releaseNote'],
+    bootstrapMinDl: -1
+  });
+  assert.ok(disabled);
+  assert.equal(disabled.needsI18n, false);
+  assert.equal(disabled.priority, 'P2');
+
+  const highGate = classifyHarvestQueueEntry({
+    id: 'tiny-high-gate',
+    name: 'Tiny High Gate',
+    repo: 'acme/tiny-high-gate',
+    kind: 'updated',
+    dl: 12,
+    rank: 9800,
+    oldCard: { v: '1.0.0', mainSha: 'oldsha0000000001', z: 1200 },
+    version: '1.0.1',
+    hasMain: true,
+    mainSha: 'newsha0000000002',
+    vaultSize: 1300,
+    hasExistingPack: false,
+    needsDocs: true,
+    docChangeTypes: ['releaseNote'],
+    bootstrapMinDl: 5000
+  });
+  assert.ok(highGate);
+  assert.equal(highGate.needsI18n, false);
+  assert.equal(highGate.priority, 'P2');
+});
+
 test('classifyHarvestQueueEntry fallback without mainSha + mergeAuditQueue unions changeTypes', () => {
   const built = buildCardPreservingLocalized({
     p: { id: 'legacy', name: 'Legacy', author: 'A', description: 'desc', repo: 'u/legacy' },
